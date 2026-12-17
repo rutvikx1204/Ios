@@ -1,0 +1,185 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Create Android project
+        run: |
+          test -f launcher.html || { echo "launcher.html repo me upload karo"; exit 1; }
+          M=app/src/main
+          mkdir -p $M/assets $M/java/com/honey/launcher
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.honey.launcher'
+              compileSdk 34
+              defaultConfig { applicationId 'com.honey.launcher'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > $M/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <queries><intent>
+              <action android:name="android.intent.action.MAIN"/>
+              <category android:name="android.intent.category.LAUNCHER"/>
+            </intent></queries>
+            <application android:label="Honey Launcher" android:hardwareAccelerated="true"
+                android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask"
+                  android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                  <category android:name="android.intent.category.HOME"/>
+                  <category android:name="android.intent.category.DEFAULT"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > $M/java/com/honey/launcher/MainActivity.java <<'EOF'
+          package com.honey.launcher;
+          import android.app.Activity;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.graphics.*;
+          import android.graphics.drawable.Drawable;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.util.Base64;
+          import android.webkit.*;
+          import java.io.ByteArrayOutputStream;
+          import org.json.*;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+              private ValueCallback<Uri[]> chooser;
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  web = new WebView(this);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.getSettings().setDomStorageEnabled(true);
+                  web.addJavascriptInterface(this, "Native");
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                          if (chooser != null) chooser.onReceiveValue(null);
+                          chooser = cb;
+                          startActivityForResult(p.createIntent(), 1);
+                          return true;
+                      }
+                  });
+                  setContentView(web);
+                  web.loadUrl("file:///android_asset/index.html");
+              }
+
+              @JavascriptInterface public String apps() throws JSONException {
+                  PackageManager pm = getPackageManager();
+                  Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  JSONArray out = new JSONArray();
+                  for (ResolveInfo r : pm.queryIntentActivities(i, 0)) {
+                      String pkg = r.activityInfo.packageName;
+                      if (pkg.equals(getPackageName())) continue;
+                      Drawable d = r.loadIcon(pm);
+                      Bitmap bm = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888);
+                      d.setBounds(0, 0, 128, 128);
+                      d.draw(new Canvas(bm));
+                      ByteArrayOutputStream os = new ByteArrayOutputStream();
+                      bm.compress(Bitmap.CompressFormat.PNG, 100, os);
+                      out.put(new JSONObject().put("n", r.loadLabel(pm).toString()).put("p", pkg)
+                          .put("c", r.activityInfo.name)
+                          .put("i", Base64.encodeToString(os.toByteArray(), Base64.NO_WRAP)));
+                  }
+                  return out.toString();
+              }
+
+              @JavascriptInterface public void launch(String pkg, String cls) {
+                  runOnUiThread(() -> {
+                      try {
+                          startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                              .setClassName(pkg, cls).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                      } catch (Exception ignored) { }
+                  });
+              }
+
+              @Override protected void onActivityResult(int req, int res, Intent data) {
+                  if (req == 1 && chooser != null) {
+                      chooser.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(res, data));
+                      chooser = null;
+                  }
+              }
+              private void home() { web.evaluateJavascript("document.getElementById('bar').click()", null); }
+              @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); home(); }
+              @Override public void onBackPressed() { home(); }
+          }
+          EOF
+          cat > native.html <<'EOF'
+          <style>
+          body{display:block}
+          #phone{width:100%!important;height:100%!important;border:0;border-radius:0;box-shadow:none}
+          #status,#lock{display:none}
+          #island:not(.big){width:0}
+          i{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+          i img{width:88%;height:88%;border-radius:24%}
+          .app span{max-width:70px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+          #all{overflow:hidden}
+          </style>
+          <script>
+          (()=>{
+            phone.classList.add('on');
+            const list=JSON.parse(Native.apps()).sort((a,b)=>a.n.localeCompare(b.n));
+            const tile=a=>{
+              const b=document.createElement('button');b.className='app';
+              b.innerHTML='<i style="--c:#fff"><img alt=""></i><span></span>';
+              b.querySelector('img').src='data:image/png;base64,'+a.i;
+              b.querySelector('span').textContent=a.n;
+              b.onclick=()=>{if(!phone.classList.contains('jig'))Native.launch(a.p,a.c)};
+              b.onpointerdown=()=>hold=setTimeout(()=>{phone.classList.add('jig');moved=true},600);
+              return b;
+            };
+            const setup=()=>{const b=icon('Settings',0);b.querySelector('span').textContent='Wallpaper';return b};
+            document.querySelectorAll('#p0 .app,#p1 .app,#dock .app,#p2 > div').forEach(x=>x.remove());
+            $('p2').remove();
+            goPage=n=>{page=Math.max(0,Math.min(1,n));$('pages').style.transform=`translateX(${-page*100}%)`;$('dots').textContent=(page?'○ ●':'● ○')+'  Search'};
+            goPage(0);
+            const want=['dialer','messag','chrome','camera'];
+            const dock=[];want.forEach(w=>{const a=list.find(x=>x.p.toLowerCase().includes(w)&&!dock.includes(x));if(a)dock.push(a)});
+            const rest=list.filter(a=>!dock.includes(a));
+            let homes=[rest.slice(0,8),rest.slice(8,28),dock];
+            try{const o=JSON.parse(localStorage.order).map(r=>r.map(n=>list.find(a=>a.n===n)));if(o.flat().every(Boolean))homes=o}catch(e){}
+            ['p0','p1','dock'].forEach((id,k)=>homes[k].forEach(a=>$(id).append(tile(a))));
+            const grid=all.firstChild;grid.textContent='';list.forEach(a=>grid.append(tile(a)));grid.append(setup());
+            find=()=>{const q=$('q').value.toLowerCase();$('res').textContent='';list.filter(a=>a.n.toLowerCase().includes(q)).slice(0,12).forEach(a=>$('res').append(tile(a)))};
+            $('q').oninput=find;$('dots').onclick=()=>{sheet('spot');find()};find();
+            let y=0,top=0;
+            phone.addEventListener('pointerdown',e=>{y=e.clientY;top=all.scrollTop},true);
+            phone.addEventListener('pointermove',e=>{if(all.classList.contains('show'))all.scrollTop=top-(e.clientY-y)},true);
+            window.addEventListener('pointerup',e=>{
+              const dy=e.clientY-y;
+              if(!all.classList.contains('show')||Math.abs(dy)<10||(top===0&&dy>60))return;
+              t0=null;sy=e.clientY;moved=true;
+            },true);
+          })();
+          </script>
+          EOF
+          cat launcher.html native.html > $M/assets/index.html
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HoneyLauncher-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
